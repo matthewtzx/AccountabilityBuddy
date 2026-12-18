@@ -14,8 +14,10 @@ and lets each person tick off their own name.
 - Each person taps their own name to tick or untick. A tick posts
   "[name] has completed [task]", and the last tick also posts that everyone
   has completed it. The overview and the reminder both update.
-- `/tasks` lists tasks and today's status. `/edittask NUMBER` and
-  `/deletetask NUMBER` change or remove a task; anyone in the group can.
+- `/tasks` lists tasks and today's status. `/edittask` and `/deletetask`
+  show the tasks as buttons; tap one to change or remove it (with a Yes or No
+  before deleting). Anyone in the group can, but only the person who sent the
+  command can tap its buttons.
 - `/cancel` stops creating or editing a task. Each person has one of these
   at a time per group: starting `/addtask` or `/edittask` again replaces the
   unfinished one, and only the person who started it can tap its buttons.
