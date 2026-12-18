@@ -12,7 +12,7 @@ from telegram.request import BaseRequest
 
 import bot as app
 import storage
-from conftest import CHAT, A, B, make_task
+from conftest import CHAT, A, B, C, make_task
 from test_bot import at
 
 NAMES = {A: "Alice", B: "Bob"}
@@ -116,21 +116,33 @@ def reach_people_step(group, user, name):
 
 
 def test_edittask_while_addtask_is_open_replaces_it_tc58(group):
-    make_task()
+    task = make_task()
     group.send(A, "/addtask")
-    calls = group.send(A, "/edittask 1")
+    calls = group.send(A, "/edittask")
     assert "unfinished task creation was cancelled" in texts(calls)[0]
-    group.tap(A, "edit:name", sent_id(calls))
+    task_list = sent_id(calls)
+    assert any("what would you like to change" in text
+               for text in texts(group.tap(A, f"editpick:{task['id']}", task_list)))
+    group.tap(A, "edit:name", task_list)  # the menu replaces the list in the same message
     assert any("task updated" in text for text in texts(group.send(A, "Evening devo")))
     assert storage.get_task_by_number(CHAT, 1)["name"] == "Evening devo"
     assert texts(group.send(A, "/cancel")) == ["there is nothing to cancel."]
 
 
-def test_bad_edittask_number_keeps_the_open_addtask(group):
-    make_task()
+def test_edittask_with_no_tasks_keeps_the_open_addtask_tc46(group):
     group.send(A, "/addtask")
-    assert "couldn't find task 99" in texts(group.send(A, "/edittask 99"))[0]
+    assert texts(group.send(A, "/edittask")) == ["there are no tasks to edit. use /addtask to create one."]
     assert texts(group.send(A, "Gym")) == ["how often should it be done?"]
+
+
+def test_only_the_sender_can_use_an_edit_list_tc66(group):
+    first, _ = make_task("one"), make_task("two")
+    alice_list = sent_id(group.send(A, "/edittask"))
+    calls = group.tap(B, f"editpick:{first['id']}", alice_list)
+    assert alerts(calls) == [app.STALE_BUTTON_TEXT]
+    assert [call["method"] for call in calls] == ["answerCallbackQuery"]  # no task opens
+    calls = group.tap(A, f"editpick:{first['id']}", alice_list)
+    assert any("what would you like to change" in text for text in texts(calls))
 
 
 def test_own_flow_cannot_use_someone_elses_buttons_tc59(group):
@@ -146,7 +158,7 @@ def test_own_flow_cannot_use_someone_elses_buttons_tc59(group):
     group.tap(B, "assign:done", bob_list)  # Bob can still finish his own
     group.tap(A, "assign:done", alice_list)
     tasks = {task["name"]: storage.task_member_ids(task["id"]) for task in storage.active_tasks(CHAT)}
-    assert tasks == {"Read": {B}, "Gym": {A}}
+    assert tasks == {"Read": {A, B, C}, "Gym": {A, B, C}}  # FR-06: each creator left everyone selected
 
 
 def test_other_person_without_a_flow_is_turned_away_tc54(group):
@@ -154,4 +166,4 @@ def test_other_person_without_a_flow_is_turned_away_tc54(group):
     assert alerts(group.tap(B, f"assign:{B}", alice_list)) == [app.STALE_BUTTON_TEXT]
     assert texts(group.send(B, "hijack")) == []
     group.tap(A, "assign:done", alice_list)
-    assert storage.task_member_ids(storage.active_tasks(CHAT)[0]["id"]) == {A}
+    assert storage.task_member_ids(storage.active_tasks(CHAT)[0]["id"]) == {A, B, C}

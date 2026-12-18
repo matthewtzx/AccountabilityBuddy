@@ -27,6 +27,7 @@ from telegram.warnings import PTBUserWarning
 
 import storage
 from logic import (
+    MAX_BUTTONS,
     chunk_overview,
     day_from_code,
     parse_interval,
@@ -58,8 +59,9 @@ except ZoneInfoNotFoundError as exc:
 
 (
     ADD_NAME, ADD_SCHEDULE_TYPE, ADD_SCHEDULE_VALUE, ADD_TIME, ADD_PEOPLE,
-    EDIT_CHOICE, EDIT_NAME, EDIT_SCHEDULE_TYPE, EDIT_SCHEDULE_VALUE, EDIT_CYCLE, EDIT_TIME, EDIT_PEOPLE,
-) = range(12)
+    EDIT_PICK, EDIT_CHOICE, EDIT_NAME, EDIT_SCHEDULE_TYPE, EDIT_SCHEDULE_VALUE, EDIT_CYCLE, EDIT_TIME,
+    EDIT_PEOPLE,
+) = range(13)
 FLOW_TIMEOUT_SECONDS = 15 * 60
 
 NAME_PROMPT = "what is the task name? e.g: Daily devo\n\nsend /cancel to stop."
@@ -71,6 +73,8 @@ WEEKDAY_ERROR = "sorry, i couldn't understand those days. separate full or short
 TIME_ERROR = f"please use 24-hour HH:MM in {TIMEZONE_NAME} time, e.g: 07:30 or 21:00"
 PRIVATE_TEXT = "i only work in group chats. add me to a group, then send /join there."
 STALE_BUTTON_TEXT = "only the person who started this can answer it, or it has expired."
+DELETED_TASK_TEXT = "that task has been deleted."
+EXPIRED_DELETE_TEXT = "this has expired. send /deletetask again."
 
 
 def now() -> datetime:
@@ -98,6 +102,34 @@ def people_keyboard(chat_id: int, selected: set[int]) -> InlineKeyboardMarkup:
     ]
     rows.append([InlineKeyboardButton("Done", callback_data="assign:done")])
     return InlineKeyboardMarkup(rows)
+
+
+def task_list(tasks, prompt: str, data_for) -> tuple[str, InlineKeyboardMarkup]:
+    """FR-24, FR-26: one button per task. Buttons carry the task id, so renumbering never picks the wrong one."""
+    rows = [
+        [InlineKeyboardButton(f"#{task['task_number']} {task['name']}"[:64], callback_data=data_for(task))]
+        for task in tasks[:MAX_BUTTONS]
+    ]
+    if len(tasks) > MAX_BUTTONS:
+        prompt += f"\n\n(only the first {MAX_BUTTONS} tasks are shown.)"
+    return prompt, InlineKeyboardMarkup(rows)
+
+
+def edit_menu_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("name", callback_data="edit:name"),
+         InlineKeyboardButton("schedule", callback_data="edit:schedule")],
+        [InlineKeyboardButton("reminder time", callback_data="edit:time"),
+         InlineKeyboardButton("people involved", callback_data="edit:people")],
+    ])
+
+
+def task_in_chat(task_id: int, chat_id: Optional[int]):
+    """The task if it is still active in this chat, otherwise None."""
+    task = storage.get_task(task_id)
+    if task is None or not task["active"] or task["chat_id"] != chat_id:
+        return None
+    return task
 
 
 PEOPLE_PROMPT = (
@@ -177,7 +209,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "1. everyone sends /join once so they can be picked for tasks\n"
         "2. /addtask creates a task\n"
         "3. /tasks lists this chat's tasks and today's status\n"
-        "4. /edittask NUMBER changes one, /deletetask NUMBER removes one\n\n"
+        "4. /edittask changes one and /deletetask removes one: send it, then tap the task\n\n"
         f"at 12am on a day a task is due i post an overview, and at the reminder time i post a reminder. "
         f"all times are {TIMEZONE_NAME}."
     )
@@ -225,7 +257,7 @@ async def send_task_list(update: Update) -> None:
             f"people: {', '.join(p.name for p in view.people)}",
             f"today: {status}",
         ]
-    lines += ["", "use /edittask NUMBER to change a task or /deletetask NUMBER to remove one."]
+    lines += ["", "to change or remove a task, send /edittask or /deletetask and tap it."]
     for piece in split_text("\n".join(lines)):
         await update.effective_message.reply_text(piece)
 
@@ -233,21 +265,6 @@ async def send_task_list(update: Update) -> None:
 @group_only
 async def list_tasks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await send_task_list(update)
-
-
-async def find_task_from_args(update: Update, context: ContextTypes.DEFAULT_TYPE, command: str):
-    """Return the task named by the command's number, or None after replying."""
-    if not context.args:
-        await send_task_list(update)
-        return None
-    text = context.args[0].lstrip("#")
-    task = storage.get_task_by_number(update.effective_chat.id, int(text)) if text.isdigit() else None
-    if task is None:
-        await update.message.reply_text(
-            f"i couldn't find task {context.args[0]} in this chat. send /tasks to see the numbers, "
-            f"then e.g: /{command} 1"
-        )
-    return task
 
 
 # ---------------------------------------------------------------- shared flow steps
@@ -321,13 +338,13 @@ async def stale_flow_button(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
 @group_only
 async def add_task(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    chat_id, user_id = update.effective_chat.id, update.effective_user.id
+    chat_id = update.effective_chat.id
     members = {member["user_id"] for member in storage.list_members(chat_id)}
     if not members:
         await update.message.reply_text("nobody has joined yet. everyone involved should send /join first.")
         return ConversationHandler.END
     notice = replaced_notice(update, context)
-    drafts(context)[chat_id] = {"mode": "add", "assignees": {user_id} & members}
+    drafts(context)[chat_id] = {"mode": "add", "assignees": members}  # FR-06: everyone starts selected
     await update.message.reply_text(notice + NAME_PROMPT)
     return ADD_NAME
 
@@ -390,20 +407,32 @@ async def add_people(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
 
 @group_only
 async def edit_task(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Optional[int]:
-    task = await find_task_from_args(update, context, "edittask")
-    if task is None:
+    """FR-24: any text after the command is ignored; the task is picked from buttons."""
+    tasks = storage.active_tasks(update.effective_chat.id)
+    if not tasks:
+        await update.message.reply_text("there are no tasks to edit. use /addtask to create one.")
         return None  # keep any flow that is already open
     notice = replaced_notice(update, context)
-    drafts(context)[update.effective_chat.id] = {"mode": "edit", "task_id": task["id"]}
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("name", callback_data="edit:name"),
-         InlineKeyboardButton("schedule", callback_data="edit:schedule")],
-        [InlineKeyboardButton("reminder time", callback_data="edit:time"),
-         InlineKeyboardButton("people involved", callback_data="edit:people")],
-    ])
-    await ask(update, context,
-              f"{notice}what would you like to change?\n\n{describe_task(task)}\n\nsend /cancel to stop.",
-              keyboard)
+    drafts(context)[update.effective_chat.id] = {"mode": "edit"}
+    text, keyboard = task_list(tasks, f"{notice}which task do you want to change?\n\nsend /cancel to stop.",
+                               lambda task: f"editpick:{task['id']}")
+    await ask(update, context, text, keyboard)
+    return EDIT_PICK
+
+
+@flow_button
+async def edit_pick(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    task = task_in_chat(int(query.data.split(":", 1)[1]), update.effective_chat.id)
+    if task is None:
+        await query.answer(DELETED_TASK_TEXT, show_alert=True)
+        return EDIT_PICK  # FR-31: the other tasks on the list still work
+    await query.answer()
+    get_draft(update, context)["task_id"] = task["id"]
+    await query.edit_message_text(
+        f"what would you like to change?\n\n{describe_task(task)}\n\nsend /cancel to stop.",
+        reply_markup=edit_menu_keyboard(),
+    )
     return EDIT_CHOICE
 
 
@@ -519,27 +548,47 @@ async def save_edit(update: Update, context: ContextTypes.DEFAULT_TYPE, fields: 
 
 @group_only
 async def delete_task(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    task = await find_task_from_args(update, context, "deletetask")
-    if task is None:
+    """FR-26: any text after the command is ignored; a number never deletes a task directly."""
+    tasks = storage.active_tasks(update.effective_chat.id)
+    if not tasks:
+        await update.message.reply_text("there are no tasks to delete.")
         return
-    keyboard = InlineKeyboardMarkup([[
-        InlineKeyboardButton("Yes, delete", callback_data=f"delete:yes:{task['id']}"),
-        InlineKeyboardButton("No", callback_data=f"delete:no:{task['id']}"),
-    ]])
-    await update.message.reply_text(
-        f"delete task #{task['task_number']} ({task['name']})? its past completions are kept.",
-        reply_markup=keyboard,
-    )
+    owner = update.effective_user.id
+    text, keyboard = task_list(tasks, "which task should be deleted? tap it below.",
+                               lambda task: f"delete:pick:{task['id']}:{owner}")
+    await update.message.reply_text(text, reply_markup=keyboard)
 
 
 async def confirm_delete(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """FR-27 and FR-31. Callback data is delete:<pick|yes|no>:<task id>:<id of who sent /deletetask>."""
     query = update.callback_query
-    _, answer, task_id = query.data.split(":")
-    task = storage.get_task(int(task_id))
+    parts = query.data.split(":")
+    if len(parts) != 4:  # a Yes or No sent before v0.5, with no owner recorded
+        await query.answer(EXPIRED_DELETE_TEXT, show_alert=True)
+        return
+    _, action, task_id, owner_id = parts
+    if int(owner_id) != update.effective_user.id:
+        await query.answer(STALE_BUTTON_TEXT, show_alert=True)
+        return
+    task = task_in_chat(int(task_id), update.effective_chat.id)
+    if action == "pick":
+        if task is None:
+            await query.answer(DELETED_TASK_TEXT, show_alert=True)
+            return  # the list keeps working for the other tasks
+        await query.answer()
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton("Yes, delete", callback_data=f"delete:yes:{task['id']}:{owner_id}"),
+            InlineKeyboardButton("No", callback_data=f"delete:no:{task['id']}:{owner_id}"),
+        ]])
+        await query.edit_message_text(
+            f"delete task #{task['task_number']} ({task['name']})? its past completions are kept.",
+            reply_markup=keyboard,
+        )
+        return
     await query.answer()
-    if task is None or not task["active"] or task["chat_id"] != update.effective_chat.id:
+    if task is None:
         await query.edit_message_text("that task has already been deleted.")
-    elif answer == "no":
+    elif action == "no":
         await query.edit_message_text(f"nothing was deleted. task #{task['task_number']} ({task['name']}) is kept.")
     else:
         storage.delete_task(task["id"])
@@ -717,8 +766,8 @@ async def post_init(application: Application) -> None:
         ("join", "Let people pick you for tasks in this chat"),
         ("addtask", "Create a recurring task"),
         ("tasks", "List tasks and today's status"),
-        ("edittask", "Change a task: /edittask NUMBER"),
-        ("deletetask", "Delete a task: /deletetask NUMBER"),
+        ("edittask", "Change a task: send it, then tap the task"),
+        ("deletetask", "Delete a task: send it, then tap the task"),
         ("cancel", "Stop creating or editing a task"),
     ])
     application.job_queue.run_repeating(scheduler_tick, interval=30, first=1)
@@ -746,6 +795,7 @@ def build_application(token: str, request: Optional[BaseRequest] = None) -> Appl
             ADD_SCHEDULE_VALUE: [MessageHandler(text, add_schedule_value)],
             ADD_TIME: [MessageHandler(text, add_time)],
             ADD_PEOPLE: [CallbackQueryHandler(add_people, pattern=r"^assign:")],
+            EDIT_PICK: [CallbackQueryHandler(edit_pick, pattern=r"^editpick:")],
             EDIT_CHOICE: [CallbackQueryHandler(edit_choice, pattern=r"^edit:")],
             EDIT_NAME: [MessageHandler(text, edit_name)],
             EDIT_SCHEDULE_TYPE: [CallbackQueryHandler(on_schedule_type, pattern=r"^schedule:")],
@@ -762,7 +812,7 @@ def build_application(token: str, request: Optional[BaseRequest] = None) -> Appl
     application.add_handler(CallbackQueryHandler(on_tick, pattern=r"^t:"))
     application.add_handler(CallbackQueryHandler(on_legacy_complete, pattern=r"^complete:"))
     application.add_handler(CallbackQueryHandler(confirm_delete, pattern=r"^delete:"))
-    application.add_handler(CallbackQueryHandler(stale_flow_button, pattern=r"^(assign|schedule|edit|cycle):"))
+    application.add_handler(CallbackQueryHandler(stale_flow_button, pattern=r"^(assign|schedule|edit|editpick|cycle):"))
     application.add_handler(MessageHandler(filters.StatusUpdate.MIGRATE, on_migrate))
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("join", join))
